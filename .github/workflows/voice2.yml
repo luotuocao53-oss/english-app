@@ -1,0 +1,146 @@
+name: Build voice APK 2
+on:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/voice2*']
+  workflow_dispatch:
+permissions:
+  contents: write
+jobs:
+  list:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - run: unzip -o -q EnglishDaily-phone.zip -d project
+      - name: Patch app
+        working-directory: project/app/src/main
+        shell: python
+        run: |
+          def edit(path, old, new):
+              s = open(path, encoding='utf-8').read()
+              assert s.count(old) == 1, path
+              open(path, 'w', encoding='utf-8').write(s.replace(old, new))
+          lib = r'''
+          function cut(t){return t.trim().split(/(?<=[.!?]["”’]?)(?<!\b(?:Mr|Mrs|Ms|Dr)\.)\s+/).filter(Boolean)}
+          function vid(t){let a=7,b=9;for(const c of t){const k=c.codePointAt(0);a=Math.imul(a^k,2654435761);a^=a>>>15;b=Math.imul(b^k,1597334677);b^=b>>>13}return (a>>>0).toString(36)+'_'+(b>>>0).toString(36)}
+          '''
+          js = lib + r'''
+          let au=new Audio,sq=0;
+          document.onvisibilitychange=()=>{if(document.hidden)vStop()};
+          function vStop(){sq++;au.pause();window.AndroidTTS&&AndroidTTS.stop()}
+          function vSay(u){
+          const n=++sq,p=cut(u.text);let i=0,off=0;
+          const fall=()=>{if(n!=sq||off)return;off=1;au.pause();AndroidTTS.speak(p.slice(i).join(' '),u.rate)};
+          const next=()=>{
+          if(n!=sq||off)return;
+          if(i>=p.length)return u.onend&&u.onend();
+          const d=AndroidTTS.audio(vid(p[i]));if(!d)return fall();
+          au.onended=()=>{i++;next()};au.onerror=fall;
+          au.src='data:audio/ogg;base64,'+d;
+          au.defaultPlaybackRate=au.playbackRate=u.rate;
+          au.play().catch(fall)};
+          next()}
+          '''
+          html = 'assets/index.html'
+          edit(html, 'speak:u=>AndroidTTS.speak(u.text,u.rate),cancel:()=>AndroidTTS.stop()', 'speak:vSay,cancel:vStop')
+          edit(html, 'if(window.AndroidTTS){', js + 'if(window.AndroidTTS){')
+          java = 'java/com/example/english/MainActivity.java'
+          line = 'w.getSettings().setJavaScriptEnabled(true);'
+          edit(java, line, line + 'w.getSettings().setMediaPlaybackRequiresUserGesture(false);')
+          line = '@JavascriptInterface public void stop()'
+          edit(java, line, '''@JavascriptInterface public String audio(String id) {
+                  try (java.io.InputStream in = getAssets().open("v/" + id + ".ogg")) {
+                      java.io.ByteArrayOutputStream o = new java.io.ByteArrayOutputStream();
+                      byte[] b = new byte[8192];
+                      for (int n; (n = in.read(b)) > 0; ) o.write(b, 0, n);
+                      return android.util.Base64.encodeToString(o.toByteArray(), android.util.Base64.NO_WRAP);
+                  } catch (java.io.IOException e) { return ""; }
+              }
+              ''' + line)
+          open('/tmp/list.js', 'w').write(lib + r'''
+          const fs=require('fs'),h=fs.readFileSync('assets/index.html','utf8');
+          const part=k=>h.split('id="'+k+'">')[1].split('</script>')[0];
+          const el=()=>({textContent:'',innerHTML:'',insertAdjacentHTML(){}});
+          globalThis.window={};globalThis.Audio=class{};globalThis.document={getElementById:k=>({textContent:part(k)}),querySelectorAll:()=>[]};
+          for(const k of ['m','n','r','s','pop'])globalThis[k]=el();
+          const code=h.slice(h.lastIndexOf('<script>')+8,h.lastIndexOf('</script>'));
+          const [A,P]=new Function(code+';return [A,P]')();
+          const T=[];
+          for(const w of A){T.push(w.e);if(w.a)T.push(w.a.replace('%',w.e),w.b.replace('%',w.e));if(w.xs)T.push(w.xs[0],w.xs[2]||'')}
+          for(const [t,x] of P)T.push(x,...x.replace(/(Mrs?)\./g,'$1§').match(/.+?[.?!]"?(\s+|$)/g).map(s=>s.replace(/§/g,'.')));
+          const o={};for(const t of T)for(const c of cut(t)){const k=vid(c);if(o[k]&&o[k]!=c)throw 'hash '+c;o[k]=c}
+          fs.writeFileSync('/tmp/texts.json',JSON.stringify(o));console.log(Object.keys(o).length);
+          ''')
+          import subprocess
+          subprocess.run(['node', '/tmp/list.js'], check=True)
+      - run: cp /tmp/texts.json project/
+      - uses: actions/upload-artifact@v4
+        with:
+          name: project
+          path: project
+  speak:
+    needs: list
+    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        part: [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15]
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: project
+      - run: |
+          sudo apt-get update -q && sudo apt-get install -y -q ffmpeg
+          python3 -m venv e && e/bin/pip install -q 'sherpa-onnx<2' numpy
+          curl -fsSL --retry 5 https://github.com/k2-fsa/sherpa-onnx/releases/download/tts-models/kokoro-en-v0_19.tar.bz2 | tar xj
+          mkdir v
+          cat > s.py <<'X'
+          import json, subprocess, sherpa_onnx as S, numpy as np
+          k = 'kokoro-en-v0_19/'
+          t = S.OfflineTts(S.OfflineTtsConfig(model=S.OfflineTtsModelConfig(kokoro=S.OfflineTtsKokoroModelConfig(model=k+'model.onnx', voices=k+'voices.bin', tokens=k+'tokens.txt', data_dir=k+'espeak-ng-data'), num_threads=4)))
+          n = 0
+          assert len(t.generate('Hello.', sid=0, speed=1.0).samples) > 4000
+          for i, x in sorted(json.load(open('texts.json')).items())[${{ matrix.part }}::16]:
+              a = t.generate(x if x[-1] in '.!?"' else x + '.', sid=0, speed=1.0)
+              if len(a.samples):
+                  n += 1
+                  subprocess.run(['ffmpeg', '-v', 'error', '-f', 'f32le', '-ar', str(a.sample_rate), '-ac', '1', '-i', '-', '-c:a', 'libopus', '-b:a', '16k', 'v/'+i+'.ogg'], input=np.array(a.samples, dtype='float32').tobytes(), check=True)
+          print(n)
+          assert n > 1200
+          X
+          e/bin/python s.py
+      - uses: actions/upload-artifact@v4
+        with:
+          name: v-${{ matrix.part }}
+          path: v
+          if-no-files-found: error
+  build:
+    needs: speak
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          name: project
+          path: project
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: v-*
+          merge-multiple: true
+          path: project/app/src/main/assets/v
+      - run: test $(ls project/app/src/main/assets/v | wc -l) -gt 20000
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: '17'
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.7'
+      - run: gradle assembleDebug --no-daemon -Dorg.gradle.jvmargs=-Xmx4g
+        working-directory: project
+      - run: |
+          cp project/app/build/outputs/apk/debug/app-debug.apk EnglishDaily-voice2.apk
+          test $(unzip -l EnglishDaily-voice2.apk | grep -c 'assets/v/') -gt 20000
+          gh release delete voice2 --yes --cleanup-tag || true
+          gh release create voice2 EnglishDaily-voice2.apk --title "EnglishDaily voice" --notes "Offline voice"
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
